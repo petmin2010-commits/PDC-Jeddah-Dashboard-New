@@ -2687,6 +2687,8 @@ app.get('/api/safety/contractor-evaluation',requireAuth_,async(req,res)=>{
   }
 });
 
+require('./contracts-timeline-server')({app,requireAuth_,valuesGetFrom_,HR_SPREADSHEET_ID,qSheet,city:'جدة',isAdmin:userAdminSystem_.isAdmin});
+
 app.get('/api/hr/staff',requireAuth_,async(req,res)=>{
   try{
     const result=await getHrStaffData_();
