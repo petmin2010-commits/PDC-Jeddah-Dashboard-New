@@ -4562,3 +4562,21 @@ body.vd-sidebar-collapsed .vd-sidebar-toggle{
  height:11px!important;
  background:var(--story-color)!important;
 }
+
+/* 155 audit split: date violations share AK=yes consultant trunk; AK=no stays red. */
+.target-tree .docs-first-level .ak-uds-received-node .af-consultant-children > .sequence-kind-date {
+  --story-color:#ea580c!important; margin:0!important; width:100%!important;
+}
+.target-tree .docs-first-level .ak-uds-received-node .af-consultant-children > .sequence-kind-date:before {
+  content:"";position:absolute;right:-11px!important;left:auto!important;top:50%!important;
+  width:10px!important;height:2px!important;background:#ea580c!important;
+}
+.target-tree .docs-first-level .sequence-kind-date .sequence-155-card {
+  background:#fff7ed!important;border:1px solid #fdba74!important;border-right:4px solid #ea580c!important;
+  box-shadow:0 5px 14px rgba(234,88,12,.12)!important;min-height:62px!important;padding:7px 5px!important;
+}
+.target-tree .docs-first-level .sequence-kind-date .sequence-155-card span,
+.target-tree .docs-first-level .sequence-kind-date .sequence-155-card small {color:#9a3412!important;}
+.target-tree .docs-first-level .sequence-kind-date .sequence-155-card strong {color:#ea580c!important;}
+.target-tree .docs-first-level .sequence-kind-date .sequence-155-card:focus-visible {outline-color:#ea580c!important;}
+.sequence-155-table-wrap a {color:#2563eb;text-decoration:underline;}

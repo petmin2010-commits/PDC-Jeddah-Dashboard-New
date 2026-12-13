@@ -1297,6 +1297,7 @@ async function getWednesdayMeetingData(){
 
     const obj={
       _row:i+2,
+      sourceRowUrl:'https://docs.google.com/spreadsheets/d/'+encodeURIComponent(SPREADSHEET_ID)+'/edit?gid=1068069007&range=D'+(i+2),
       workOrder,
       assignedDate:clean_(r[ix.assignedDate]),
       contractor:clean_(r[ix.contractor])||'غير محدد',
