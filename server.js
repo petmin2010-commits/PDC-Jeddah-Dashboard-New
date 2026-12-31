@@ -950,12 +950,12 @@ async function getWorkOrderMasterEnrichment(){
   }));
 }
 
-async function readConfiguredSheet_(cfg,cacheKey){
+async function readConfiguredSheet_(cfg,cacheKey,providedValues){
   const key='PDC_V4_'+cacheKey;
   if(cacheKey!=='workorders'){const hit=cacheGet(key);if(hit)return hit}
   // صفحة الطوارئ تعتمد فقط على الأعمدة حتى V. حصر النطاق هنا يقلل
   // حجم استجابة Google Sheets ووقت فتح التاب بصورة ملحوظة.
-const endColumn=cacheKey==='workorders'?'BD':cacheKey==='emergency'?'Z':cacheKey==='connections'?'AO':cacheKey==='permits'?'T':'AZ';  const values=await valuesGet(`${qSheet(cfg.sheet)}!A:${endColumn}`);
+const endColumn=cacheKey==='workorders'?'BD':cacheKey==='emergency'?'Z':cacheKey==='connections'?'AO':cacheKey==='permits'?'T':'AZ';  const values=providedValues??await valuesGet(`${qSheet(cfg.sheet)}!A:${endColumn}`);
   const headerRow=cfg.headerRow||1;
   if(values.length<headerRow)return [];
   const headers=(values[headerRow-1]||[]).map(clean_);
@@ -1448,6 +1448,43 @@ async function enrichWithWorkOrderH_(rows){
     if(hValue)out._search=((out._search||'')+' '+hValue).toLowerCase();
     return out;
   });
+}
+
+const THURSDAY_TECH_RANGES_={projects:'AZ',connections:'AO',permits:'T',emergency:'Z'};
+let thursdayTechnicalInFlight_=null;
+async function getThursdayTechnicalPages(){
+  if(thursdayTechnicalInFlight_)return thursdayTechnicalInFlight_;
+  const started=Date.now();
+  const task=(async()=>{
+    const keys=Object.keys(THURSDAY_TECH_RANGES_), result={}, pending=[];
+    for(const key of keys){
+      const cached=cacheGet('PDC_V4_'+key);
+      if(cached){result[key]={rows:cached};continue}
+      const range=qSheet(APP.PAGES[key].sheet)+'!A:'+THURSDAY_TECH_RANGES_[key];
+      const values=getCachedValues_(SPREADSHEET_ID+'|'+range);
+      if(values){result[key]={rows:await readConfiguredSheet_(APP.PAGES[key],key,values)};continue}
+      pending.push({key,range});
+    }
+    if(pending.length){
+      assertConfig();
+      const sheets=await getSheets();
+      const response=await sheets.spreadsheets.values.batchGet({spreadsheetId:SPREADSHEET_ID,ranges:pending.map(x=>x.range),valueRenderOption:'FORMATTED_VALUE'},{timeout:45000,retry:false});
+      const lists=response.data.valueRanges;
+      if(!Array.isArray(lists)||lists.length!==pending.length)throw Error('استجابة Google Sheets غير مكتملة');
+      for(let i=0;i<pending.length;i++){
+        const {key,range}=pending[i],entry=lists[i];
+        if(!entry||!entry.range||!Array.isArray(entry.values)||entry.values.length<(APP.PAGES[key].headerRow||1))throw Error('تعذر قراءة بيانات '+key);
+        const vals=setCachedValues_(SPREADSHEET_ID+'|'+range,entry.values);
+        result[key]={rows:await readConfiguredSheet_(APP.PAGES[key],key,vals)};
+      }
+    }
+    const fields=['workOrder','assignedDate','progress','executionStatus','excavationProgress','extensionProgress','permitStatus','status','stage','stageStatus','contractor','delay','noticeNo','actionTaken','archive'];
+    for(const key of keys){result[key]={rows:result[key].rows.map(row=>Object.fromEntries(fields.filter(f=>Object.hasOwn(row,f)).map(f=>[f,row[f]])))}}
+    console.info('Thursday technical batch: '+(Date.now()-started)+'ms; '+keys.map(k=>k+'='+result[k].rows.length).join(', '));
+    return result;
+  })();
+  thursdayTechnicalInFlight_=task;
+  try{return await task}finally{thursdayTechnicalInFlight_=null}
 }
 
 async function getPageData(pageKey){
@@ -2240,7 +2277,7 @@ const askNaifDashboardIndex_=createNaifDashboardIndex({APP});
 const askNaifBriefing_=createNaifBriefings({getSmartThursdayPage_,getWednesdayMeetingData,canTab:canNaifCatalogTab_});
 const askNaifStage_=createNaifStageExpert({APP,readConfiguredSheet:readConfiguredSheet_,canPage:canNaifPage_});
 const askNaifInvestigation_=createNaifInvestigations({APP,readConfiguredSheet:readConfiguredSheet_,canPage:canNaifPage_});
-const METHODS={getNaifAdviceQuality,getBootData,getSecondaryMasterKpis,getWorkOrderMasterEnrichment,getPageData,getWednesdayMeetingData,getMonitorData,getFullMonitorData,getProjectNews,saveSmartHistory,syncThursdayProgressHistory,getWorkOrder360,clearDashboardCache};
+const METHODS={getNaifAdviceQuality,getBootData,getSecondaryMasterKpis,getWorkOrderMasterEnrichment,getThursdayTechnicalPages,getPageData,getWednesdayMeetingData,getMonitorData,getFullMonitorData,getProjectNews,saveSmartHistory,syncThursdayProgressHistory,getWorkOrder360,clearDashboardCache};
 
 const app=express();
 const PUBLIC_DIR=path.join(__dirname,'public');
