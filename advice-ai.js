@@ -97,7 +97,10 @@ function extractResponseText(data){
  return '';
 }
 
+let aiUnavailableUntil=0;
+const aiReady=()=>openAi.status().active&&Date.now()>=aiUnavailableUntil;
 async function analyzeWithAI(change){
+ if(Date.now()<aiUnavailableUntil)throw new Error('OPENAI_HTTP_404');
  let apiKey=openAi.getApiKey();
  const model=process.env.ADVICE_AI_MODEL||'gpt-5-mini';
  if(!apiKey)return {enabled:false,classification:'بانتظار وكيل الذكاء الاصطناعي',score:null,reason:openAi.reason()||'لم يتم تفعيل مفتاح OpenAI API بعد.',newInformation:[],substantive:null,model:''};
@@ -118,7 +121,7 @@ async function analyzeWithAI(change){
   const backupKey=openAi.getApiKey();
   if(backupKey&&backupKey!==apiKey){apiKey=backupKey;resp=await request(apiKey);}
  }
- if(!resp.ok){openAi.recordHttpError(resp.status,apiKey);throw new Error('OPENAI_HTTP_'+resp.status);}
+ if(!resp.ok){if(resp.status===404)aiUnavailableUntil=Date.now()+5*60*1000;openAi.recordHttpError(resp.status,apiKey);throw new Error('OPENAI_HTTP_'+resp.status);}
  const data=await resp.json(),raw=extractResponseText(data).trim();
  const parsed=JSON.parse(raw.replace(/^```json\s*/i,'').replace(/```$/,'').trim());
  return {enabled:true,classification:clean(parsed.classification)||'ضعيف',score:Number.isFinite(Number(parsed.score))?Math.max(0,Math.min(100,Number(parsed.score))):null,reason:clean(parsed.reason),newInformation:Array.isArray(parsed.new_information)?parsed.new_information.map(clean).filter(Boolean).slice(0,8):[],substantive:parsed.substantive===true,model};
@@ -223,7 +226,7 @@ async function syncAdviceHistory(opts){
    if(isClosingStage(item.stage))analysis={enabled:false,classification:'مستبعد - مرحلة الإغلاق',score:null,reason:'أمر العمل في مرحلة الإغلاق؛ يُحفظ التغيير تاريخيًا ولا يُرسل لوكيل الذكاء الاصطناعي ولا يدخل في مؤشرات جودة الإفادات.',newInformation:[],substantive:null,model:''};
    else if(futureWaitAnalysis(item))analysis=futureWaitAnalysis(item);
    else if(!prev)analysis=baselineAnalysis(item);
-   else if(openAi.status().active&&aiCalls<maxAi){try{aiCalls++;analysis=await analyzeWithAI({...item,previousAdvice:prev.advice,previousTimestamp:prev.adviceTimestamp});}catch(e){analysis={enabled:false,classification:'بانتظار وكيل الذكاء الاصطناعي',score:null,reason:openAi.reason()||'تعذر تحليل الإفادة مؤقتًا. تحقق من اتصال النموذج وإعداداته.',newInformation:[],substantive:null,model:''};}}
+   else if(aiReady()&&aiCalls<maxAi){try{aiCalls++;analysis=await analyzeWithAI({...item,previousAdvice:prev.advice,previousTimestamp:prev.adviceTimestamp});}catch(e){analysis={enabled:false,classification:'بانتظار وكيل الذكاء الاصطناعي',score:null,reason:openAi.reason()||'تعذر تحليل الإفادة مؤقتًا. تحقق من اتصال النموذج وإعداداته.',newInformation:[],substantive:null,model:''};}}
    else analysis={enabled:false,classification:'بانتظار وكيل الذكاء الاصطناعي',score:null,reason:norm(prev.advice)===norm(item.advice)?'التحقق الأولي يشير إلى تعديل شكلي، لكن الحكم النهائي متروك لوكيل الذكاء الاصطناعي.':'بانتظار وكيل الذكاء الاصطناعي لتحليل القيمة التشغيلية للتغيير.',newInformation:[],substantive:null,model:''};
    const row=eventRow(item,prev,analysis,capturedAt);rows.push(row);
    const obj=historyObj(row,history.lastDataRow+rows.length);created.push(obj);latest.set(keyOf(item.source,item.workOrder,item.row),obj);
@@ -238,7 +241,7 @@ async function syncAdviceHistory(opts){
   // Retain one observation per current source row; discard removed keys.
   observedByWorkbook.set(spreadsheetId,new Map(currentAll.map(item=>{const key=keyOf(item.source,item.workOrder,item.row);return [key,latest.get(key)]}).filter(x=>x[1])));
   let finalHistory=[...history,...created].slice(-HISTORY_WINDOW);
-  if(openAi.status().active){
+  if(aiReady()){
    const remaining=Math.max(1,maxAi-aiCalls),reanalyzed=await reanalyzePending({sheets,spreadsheetId,limit:remaining,activeKeys,history:finalHistory});
    if(reanalyzed)finalHistory=await readHistory({sheets,spreadsheetId});
   }
@@ -274,7 +277,7 @@ function buildSummary(history,meta={}){
 }
 
 async function reanalyzePending({sheets,spreadsheetId,limit=20,activeKeys=null,history:providedHistory}){
- if(!openAi.status().active)return 0;
+ if(!aiReady())return 0;
  const history=providedHistory||await readHistory({sheets,spreadsheetId});
  const pending=history.filter(h=>h.classification.includes('بانتظار وكيل')&&(!activeKeys||activeKeys.has(keyOf(h.source,h.workOrder,h.sourceRow)))).slice(-Math.max(1,limit));
  let done=0;
@@ -285,7 +288,7 @@ async function reanalyzePending({sheets,spreadsheetId,limit=20,activeKeys=null,h
    const values=[[analysis.classification,analysis.score==null?'':analysis.score,analysis.reason,JSON.stringify(analysis.newInformation||[]),analysis.substantive?'TRUE':'FALSE',lastSub,analysis.model||'',nowKsa()]];
    await sheets.spreadsheets.values.update({spreadsheetId,range:`${qSheet(HISTORY_SHEET)}!O${h.rowNumber}:V${h.rowNumber}`,valueInputOption:'RAW',requestBody:{values}});
    done++;
-  }catch(e){if(!openAi.status().active)break;console.warn('Advice AI pending analysis failed:',/^OPENAI_HTTP_\d+$/.test(String(e.message))?e.message:'AI_ANALYSIS_FAILED')}
+  }catch(e){if(!aiReady())break;console.warn('Advice AI pending analysis failed:',/^OPENAI_HTTP_\d+$/.test(String(e.message))?e.message:'AI_ANALYSIS_FAILED')}
  }
  return done;
 }
