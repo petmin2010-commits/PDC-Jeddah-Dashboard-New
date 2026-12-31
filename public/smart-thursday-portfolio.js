@@ -579,7 +579,7 @@ function render(root,legacy){
  if(!host){host=document.createElement('section');host.id='stPortfolio';host.className='stp-root';const hero=root.querySelector('.st-hero');hero?hero.insertAdjacentElement('afterend',host):root.prepend(host)}
  if(P.loaded&&!P.loading&&Date.now()-P.loadedAt>180000){load(root,legacy,true);return}
  if(!P.loaded){const button=document.getElementById('stpExportReport');if(button)button.disabled=true}
- if(P.loading&&!P.loaded){host.innerHTML='<div class="stp-loading"><span></span><b>جاري تجميع مؤشرات الإنجاز الفني... ('+P.received+' / '+KEYS.length+')</b><small>المشاريع، التوصيلات، التصاريح والطوارئ — كل مسار بصورة مستقلة</small></div>';return}
+ if(P.loading&&!P.loaded){host.innerHTML='<div class="stp-loading"><span></span><b>جاري قراءة بيانات المسارات الأربعة من Google Sheets...</b><small>المشاريع، التوصيلات، التصاريح والطوارئ — كل مسار بصورة مستقلة</small></div>';return}
  if(P.error&&!P.loaded){host.innerHTML='<div class="stp-error">تعذر بناء الملخص التنفيذي: '+e(P.error)+'</div><button class="stp-retry" id="stpRetry">إعادة المحاولة</button>';document.getElementById('stpRetry').onclick=()=>{P.error='';load(root,legacy,true)};return}
  if(!P.loaded){host.innerHTML='<div class="stp-loading"><b>تهيئة الملخص التنفيذي...</b></div>';load(root,legacy);return}
  const x=P.portfolio,h=P.history||{},s=x.summary,trend=h.trend||[],latest=trend.length?trend[trend.length-1]:null,previous=trend.length>1?trend[trend.length-2]:null;
@@ -615,9 +615,9 @@ async function load(root,legacy,force=false){
  if(force){P.loaded=false;P.pages={};P.portfolio=null;P.history=null}
  render(root,legacy);
  try{
-  const settled=await Promise.allSettled(KEYS.map(async k=>{try{const page=await rpc('getPageData',[k]);if(!Array.isArray(page?.rows))throw new Error('استجابة بيانات غير صالحة');return [k,page]}catch(err){throw new Error(LABELS[k]+': '+(err?.message||String(err)))}finally{P.received++;render(root,legacy)}}));
-  const failed=settled.filter(v=>v.status==='rejected');if(failed.length)throw new Error(failed.map(v=>v.reason?.message||String(v.reason)).join(' | '));
-  P.pages=Object.fromEntries(settled.map(v=>v.value));P.portfolio=buildPortfolio();
+  const pages=await rpc('getThursdayTechnicalPages');
+  for(const key of KEYS){if(!Array.isArray(pages?.[key]?.rows))throw new Error(LABELS[key]+': استجابة بيانات غير صالحة');}
+  P.received=KEYS.length;P.pages=pages;P.portfolio=buildPortfolio();
   const payload={
    overallRate:P.portfolio.summary.construction.progressRate,totalOrders:P.portfolio.summary.construction.total,completed:P.portfolio.summary.construction.completed,
    sections:P.portfolio.sections.map(s=>({key:s.key,label:s.label,rate:s.rate,total:s.total,completed:s.completed})),
