@@ -54,7 +54,7 @@ function effectiveCurrentAdviceState(h){
 }
 
 async function ensureHistorySheet({sheets,spreadsheetId}){
- const meta=await sheets.spreadsheets.get({spreadsheetId,fields:'sheets.properties(sheetId,title)'});
+ const meta=await sheets.spreadsheets.get({spreadsheetId,fields:'sheets.properties(sheetId,title,gridProperties(rowCount))'});
  let sheet=(meta.data.sheets||[]).find(s=>s.properties?.title===HISTORY_SHEET);
  if(!sheet){
   const add=await sheets.spreadsheets.batchUpdate({spreadsheetId,requestBody:{requests:[{addSheet:{properties:{title:HISTORY_SHEET,gridProperties:{rowCount:10000,columnCount:24,frozenRowCount:1},rightToLeft:true}}}]}});
@@ -132,12 +132,46 @@ function historyObj(r,rowNumber){
  };
 }
 
-async function readHistory({sheets,spreadsheetId}){
- await ensureHistorySheet({sheets,spreadsheetId});
- const range=`${qSheet(HISTORY_SHEET)}!A2:X10000`;
- const rows=(await sheets.spreadsheets.values.get({spreadsheetId,range,valueRenderOption:'UNFORMATTED_VALUE'})).data.values||[];
- return rows.map((r,i)=>historyObj(r,i+2)).filter(x=>x.workOrder);
+const HISTORY_WINDOW=1000;
+const HISTORY_SCAN_BLOCK=10000;
+async function readHistory({sheets,spreadsheetId,properties}){
+ const props=properties||await ensureHistorySheet({sheets,spreadsheetId});
+ const gridRows=Number(props?.gridProperties?.rowCount||0);
+ if(!Number.isInteger(gridRows)||gridRows<1)throw Error('تعذر تحديد حجم سجل الإفادات');
+ const found=[];
+ let lastDataRow=1;
+ for(let end=gridRows;end>=2&&found.length<HISTORY_WINDOW;){
+  const start=Math.max(2,end-HISTORY_SCAN_BLOCK+1);
+  const values=(await sheets.spreadsheets.values.get({spreadsheetId,range:`${qSheet(HISTORY_SHEET)}!A${start}:E${end}`,valueRenderOption:'UNFORMATTED_VALUE'})).data.values||[];
+  for(let i=values.length-1;i>=0;i--){
+   const row=values[i]||[],physical=start+i;
+   if(row.some(v=>clean(v))&&lastDataRow===1)lastDataRow=physical;
+   if(clean(row[0])&&clean(row[4])&&found.length<HISTORY_WINDOW)found.push(physical);
+  }
+  end=start-1;
+ }
+ found.reverse();
+ // Read actual populated records only; group adjacent rows into bounded requests.
+ const groups=[];
+ for(const row of found){const g=groups[groups.length-1];if(g&&row===g.end+1)g.end=row;else groups.push({start:row,end:row});}
+ const history=[];
+ for(let i=0;i<groups.length;i+=50){
+  const batch=groups.slice(i,i+50);
+  const ranges=batch.map(g=>`${qSheet(HISTORY_SHEET)}!A${g.start}:X${g.end}`);
+  const response=await sheets.spreadsheets.values.batchGet({spreadsheetId,ranges,valueRenderOption:'UNFORMATTED_VALUE'});
+  const lists=response.data.valueRanges||[];
+  if(lists.length!==batch.length)throw Error('تعذر استكمال قراءة آخر سجلات الإفادات');
+  lists.forEach((entry,j)=>(entry.values||[]).forEach((row,k)=>{
+   if(clean(row[0])&&clean(row[4]))history.push(historyObj(row,batch[j].start+k));
+  }));
+ }
+ if(history.length!==found.length)throw Error('تغير سجل الإفادات أثناء القراءة؛ أعد المحاولة');
+ Object.defineProperties(history,{lastDataRow:{value:lastDataRow},gridRows:{value:gridRows}});
+ return history;
 }
+// References from live sources prevent treating orders outside the rolling history window
+// as new records. They are process-local and are never written as artificial history.
+const observedByWorkbook=new Map();
 
 function makeEventId(change,capturedAt){
  return hash([change.source,change.workOrder,change.row,change.adviceTimestamp,change.advice,capturedAt].join('|'));
@@ -167,16 +201,22 @@ async function syncAdviceHistory(opts){
  if(syncPromise)return syncPromise;
  syncPromise=(async()=>{
   const {sheets,spreadsheetId,projectsSheet,connectionsSheet}=opts;
-  await ensureHistorySheet({sheets,spreadsheetId});
-  const history=await readHistory({sheets,spreadsheetId});
-  const latest=new Map();for(const h of history)latest.set(keyOf(h.source,h.workOrder,h.sourceRow),h);
+  const properties=await ensureHistorySheet({sheets,spreadsheetId});
+  const history=await readHistory({sheets,spreadsheetId,properties});
+  const priorObserved=observedByWorkbook.get(spreadsheetId)||new Map();
+  const latest=new Map(priorObserved);
+  for(const h of history){const key=keyOf(h.source,h.workOrder,h.sourceRow),old=latest.get(key);if(!old||!old.rowNumber||h.rowNumber>=old.rowNumber)latest.set(key,h);}
   const currentAll=[
    ...await readAdviceSource({sheets,spreadsheetId,sheetName:projectsSheet,source:'المشاريع'}),
    ...await readAdviceSource({sheets,spreadsheetId,sheetName:connectionsSheet,source:'التوصيلات'})
   ];
   const current=currentAll.filter(item=>!isClosingStage(item.stage));
   const activeKeys=new Set(current.map(item=>keyOf(item.source,item.workOrder,item.row)));
-  const changes=currentAll.filter(item=>{const p=latest.get(keyOf(item.source,item.workOrder,item.row));return !p||p.advice!==item.advice||p.adviceTimestamp!==item.adviceTimestamp||p.stage!==item.stage;});
+  let referenceOnlyOrders=0;
+  const changes=currentAll.filter(item=>{const key=keyOf(item.source,item.workOrder,item.row),p=latest.get(key);
+   if(!p&&history.length){latest.set(key,{...item,sourceRow:item.row,referenceOnly:true,lastSubstantiveAt:''});referenceOnlyOrders++;return false;}
+   return !p||p.advice!==item.advice||p.adviceTimestamp!==item.adviceTimestamp||p.stage!==item.stage;
+  });
   const rows=[],created=[];let aiCalls=0,maxAi=Math.max(1,Number(process.env.ADVICE_AI_MAX_PER_SYNC||20));
   for(const item of changes){
    const prev=latest.get(keyOf(item.source,item.workOrder,item.row)),capturedAt=nowKsa();let analysis;
@@ -186,15 +226,26 @@ async function syncAdviceHistory(opts){
    else if(openAi.status().active&&aiCalls<maxAi){try{aiCalls++;analysis=await analyzeWithAI({...item,previousAdvice:prev.advice,previousTimestamp:prev.adviceTimestamp});}catch(e){analysis={enabled:false,classification:'بانتظار وكيل الذكاء الاصطناعي',score:null,reason:openAi.reason()||'تعذر تحليل الإفادة مؤقتًا. تحقق من اتصال النموذج وإعداداته.',newInformation:[],substantive:null,model:''};}}
    else analysis={enabled:false,classification:'بانتظار وكيل الذكاء الاصطناعي',score:null,reason:norm(prev.advice)===norm(item.advice)?'التحقق الأولي يشير إلى تعديل شكلي، لكن الحكم النهائي متروك لوكيل الذكاء الاصطناعي.':'بانتظار وكيل الذكاء الاصطناعي لتحليل القيمة التشغيلية للتغيير.',newInformation:[],substantive:null,model:''};
    const row=eventRow(item,prev,analysis,capturedAt);rows.push(row);
-   const obj=historyObj(row,history.length+rows.length+1);created.push(obj);latest.set(keyOf(item.source,item.workOrder,item.row),obj);
+   const obj=historyObj(row,history.lastDataRow+rows.length);created.push(obj);latest.set(keyOf(item.source,item.workOrder,item.row),obj);
   }
-  if(rows.length)await sheets.spreadsheets.values.append({spreadsheetId,range:`${qSheet(HISTORY_SHEET)}!A:X`,valueInputOption:'RAW',insertDataOption:'INSERT_ROWS',requestBody:{values:rows}});
-  let finalHistory=[...history,...created];
+  if(rows.length){
+   if(history.lastDataRow+rows.length>history.gridRows)throw Error('لا توجد صفوف مخصصة كافية لحفظ الإفادات؛ يلزم تحرير مساحة دون حذف السجل');
+   const response=await sheets.spreadsheets.values.append({spreadsheetId,range:`${qSheet(HISTORY_SHEET)}!A${Math.max(1,history.lastDataRow)}:X${history.gridRows}`,valueInputOption:'RAW',insertDataOption:'OVERWRITE',requestBody:{values:rows}});
+   const updated=String(response.data?.updates?.updatedRange||''),match=updated.match(/!\$?A\$?(\d+):\$?X\$?(\d+)$/i);
+   if(!match||Number(match[2])-Number(match[1])+1!==rows.length)throw Error('تعذر التحقق من نطاق حفظ الإفادات؛ ستعاد القراءة قبل أي محاولة جديدة');
+   created.forEach((h,i)=>{h.rowNumber=Number(match[1])+i;latest.set(keyOf(h.source,h.workOrder,h.sourceRow),h)});
+  }
+  // Retain one observation per current source row; discard removed keys.
+  observedByWorkbook.set(spreadsheetId,new Map(currentAll.map(item=>{const key=keyOf(item.source,item.workOrder,item.row);return [key,latest.get(key)]}).filter(x=>x[1])));
+  let finalHistory=[...history,...created].slice(-HISTORY_WINDOW);
   if(openAi.status().active){
-   const remaining=Math.max(1,maxAi-aiCalls),reanalyzed=await reanalyzePending({sheets,spreadsheetId,limit:remaining,activeKeys});
+   const remaining=Math.max(1,maxAi-aiCalls),reanalyzed=await reanalyzePending({sheets,spreadsheetId,limit:remaining,activeKeys,history:finalHistory});
    if(reanalyzed)finalHistory=await readHistory({sheets,spreadsheetId});
   }
-  return buildSummary(finalHistory,{created:created.length,agentEnabled:openAi.status().active,agentStatus:openAi.status().code,activeKeys,excludedClosed:currentAll.length-current.length});
+  const verified=new Map([...latest].filter(([,h])=>!h.referenceOnly));
+  for(const h of finalHistory)verified.set(keyOf(h.source,h.workOrder,h.sourceRow),h);
+  const missingHistory=current.filter(item=>!verified.has(keyOf(item.source,item.workOrder,item.row))).length;
+  return {...buildSummary(finalHistory,{created:created.length,agentEnabled:openAi.status().active,agentStatus:openAi.status().code,activeKeys,excludedClosed:currentAll.length-current.length,latestByKey:verified}),historyWindowLimit:HISTORY_WINDOW,historyWindowRows:finalHistory.length,historyWindowLastRow:finalHistory.at(-1)?.rowNumber||null,referenceOnlyOrders,missingHistoryOrders:missingHistory,historyScope:'latest-1000-records'};
  })();
  try{return await syncPromise}finally{syncPromise=null}
 }
@@ -206,7 +257,7 @@ function parseKsaStamp(v){
 function daysSince(v){const d=parseKsaStamp(v);return d?Math.max(0,(Date.now()-d.getTime())/86400000):null}
 
 function buildSummary(history,meta={}){
- const latest=new Map();for(const h of history)latest.set(keyOf(h.source,h.workOrder,h.sourceRow),h);
+ const latest=new Map(meta.latestByKey||[]);for(const h of history){const key=keyOf(h.source,h.workOrder,h.sourceRow),old=latest.get(key);if(!old||h.rowNumber>=old.rowNumber)latest.set(key,h);}
  const activeKeys=meta.activeKeys instanceof Set?meta.activeKeys:null;
  const current=[...latest.values()].filter(h=>!activeKeys||activeKeys.has(keyOf(h.source,h.workOrder,h.sourceRow))).map(effectiveCurrentAdviceState);
  const events=history.filter(h=>h.classification&&h.classification!=='خط أساس'&&!h.classification.startsWith('مستبعد')&&(!activeKeys||activeKeys.has(keyOf(h.source,h.workOrder,h.sourceRow)))).map(h=>latest.get(keyOf(h.source,h.workOrder,h.sourceRow))?.rowNumber===h.rowNumber?effectiveCurrentAdviceState(h):h);
@@ -222,9 +273,9 @@ function buildSummary(history,meta={}){
  return {sheet:HISTORY_SHEET,agentEnabled:!!meta.agentEnabled,agentStatus:meta.agentStatus||'not_configured',created:meta.created||0,totalEvents:events.length,trackedOrders:current.length,excludedClosed:Number(meta.excludedClosed||0),counts,age,suspiciousByEngineer,recent,currentOrders};
 }
 
-async function reanalyzePending({sheets,spreadsheetId,limit=20,activeKeys=null}){
+async function reanalyzePending({sheets,spreadsheetId,limit=20,activeKeys=null,history:providedHistory}){
  if(!openAi.status().active)return 0;
- const history=await readHistory({sheets,spreadsheetId});
+ const history=providedHistory||await readHistory({sheets,spreadsheetId});
  const pending=history.filter(h=>h.classification.includes('بانتظار وكيل')&&(!activeKeys||activeKeys.has(keyOf(h.source,h.workOrder,h.sourceRow)))).slice(-Math.max(1,limit));
  let done=0;
  for(const h of pending){
