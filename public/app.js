@@ -91,22 +91,27 @@ function bind(){
 function init(x){
  S.boot=x; S.masterRows=x.master.rows||[]; S.masterKpis=x.master.kpis||[];
  document.getElementById('lastUpdate').textContent=x.updatedAt;
- document.getElementById('pageTitle').textContent='لوحة المتابعة الرئيسية';
- renderMasterKpis(S.masterKpis);
- configureMasterFilters();
- applyMasterFilters();
- showBoot(false);
-
- // بعد ظهور الصفحة: حمّل أعمدة التأخير فقط في الخلفية.
- setTimeout(loadMasterEnrichment, 50);
-
- // ثم بقية المؤشرات من الأوراق الأخرى بدون تعطيل المستخدم.
- setTimeout(loadSecondaryMasterKpis, 250);
-
- // جهّز صفحة الطوارئ في الخلفية حتى تكون الشجرتان جاهزتين عند فتح التاب.
- setTimeout(()=>requestPageData('emergency',true), 500);
+ if(S.current==='master'){
+   document.getElementById('pageTitle').textContent='لوحة المتابعة الرئيسية';
+   renderMasterKpis(S.masterKpis);
+   configureMasterFilters();
+   applyMasterFilters();
+   showBoot(false);
+   scheduleMasterExtras();
+ }
 }
 
+let masterExtrasScheduled=false,masterEnrichmentStarted=false,masterSecondaryStarted=false;
+function scheduleMasterExtras(){
+ if(masterExtrasScheduled||!S.boot)return;
+ masterExtrasScheduled=true;
+ setTimeout(()=>{
+   masterExtrasScheduled=false;
+   if(S.current!=='master')return;
+   if(!masterEnrichmentStarted){masterEnrichmentStarted=true;loadMasterEnrichment();}
+   setTimeout(()=>{if(S.current==='master'&&!masterSecondaryStarted){masterSecondaryStarted=true;loadSecondaryMasterKpis();}},2000);
+ },2500);
+}
 function loadMasterEnrichment(){
  google.script.run
    .withSuccessHandler(extra=>{
@@ -233,14 +238,14 @@ function openPage(key){
  }
  if(key==='master'){
    document.getElementById('pageTitle').textContent='لوحة المتابعة الرئيسية';
-   configureMasterFilters();applyMasterFilters();return;
+   if(S.boot){configureMasterFilters();applyMasterFilters();scheduleMasterExtras();}else{document.getElementById('pageTitle').textContent='لوحة المتابعة الرئيسية — جاري تحديث البيانات...';}return;
  }
  if(isMeeting){
    document.getElementById('pageTitle').textContent='اجتماع الـ PDC';
    openWednesdayMeeting();
    return;
  }
- const pageTitle=(S.boot.pageMeta[key]?.title||key);
+ const pageTitle=(S.boot?.pageMeta?.[key]?.title||document.querySelector('.nav-item.active')?.textContent?.trim()||key);
  document.getElementById('pageTitle').textContent=pageTitle;
  if(S.pageCache[key]){loadPagePayload(S.pageCache[key]);return}
  showPageLoadingState(key,pageTitle);
