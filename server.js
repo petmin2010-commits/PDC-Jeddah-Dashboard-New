@@ -268,11 +268,14 @@ function credentialsFromEnv(){
   return null;
 }
 
+let sharedSheetsClient_=null;
 async function getSheets(){
+  if(sharedSheetsClient_)return sharedSheetsClient_;
   const creds=credentialsFromEnv();
   if(!creds) throw new Error('لم يتم إعداد حساب Google Service Account. ضع credentials.json أو GOOGLE_SERVICE_ACCOUNT_JSON.');
   const auth=new google.auth.GoogleAuth({credentials:creds, scopes:['https://www.googleapis.com/auth/spreadsheets']});
-  return google.sheets({version:'v4', auth});
+  sharedSheetsClient_=google.sheets({version:'v4', auth});
+  return sharedSheetsClient_;
 }
 
 function assertConfig(){
@@ -1341,15 +1344,20 @@ async function getWednesdayMeetingData(){
   return payload;
 }
 
+let adviceIntelligenceInFlight_=null;
 async function getAdviceIntelligence_(){
-  assertConfig();
-  const sheets=await getSheets();
-  return syncAdviceHistory({
-    sheets,
-    spreadsheetId:SPREADSHEET_ID,
-    projectsSheet:APP.PAGES.projects.sheet,
-    connectionsSheet:APP.PAGES.connections.sheet
-  });
+  const cached=cacheGet('ADVICE_INTELLIGENCE_V3');
+  if(cached)return cached;
+  if(adviceIntelligenceInFlight_)return adviceIntelligenceInFlight_;
+  const task=(async()=>{
+    assertConfig();
+    const sheets=await getSheets();
+    const result=await syncAdviceHistory({sheets,spreadsheetId:SPREADSHEET_ID,projectsSheet:APP.PAGES.projects.sheet,connectionsSheet:APP.PAGES.connections.sheet});
+    cachePut('ADVICE_INTELLIGENCE_V3',result,180);
+    return result;
+  })();
+  adviceIntelligenceInFlight_=task;
+  try{return await task}finally{adviceIntelligenceInFlight_=null}
 }
 
 // Naif reads the existing advice engine through a short-lived shared cache.
@@ -1384,7 +1392,7 @@ async function getNaifAdviceQuality(){
   return naifAdviceInFlight_;
 }
 
-async function getDataQualityPage_(){
+async function getDataQualityPage_({includeAdvice=true}={}){
   const pick=(rows,keys)=>rows.map(r=>{
     const o={_row:r._row,_fullRowSignature:r._fullRowSignature||''};
     keys.forEach(k=>{o[k]=r[k]??''});
@@ -1400,7 +1408,7 @@ async function getDataQualityPage_(){
     readConfiguredSheet_(APP.PAGES.executionViolations,'executionViolations'),
     readConfiguredSheet_(APP.PAGES.minutes,'minutes')
   ]);
-  const adviceIntelligence=await getAdviceIntelligence_().catch(e=>({agentEnabled:!!process.env.OPENAI_API_KEY,error:e.message||String(e),created:0,totalEvents:0,trackedOrders:0,counts:{},age:{},suspiciousByEngineer:[],recent:[]}));
+  const adviceIntelligence=includeAdvice?await getAdviceIntelligence_().catch(e=>({agentEnabled:!!process.env.OPENAI_API_KEY,error:e.message||String(e),created:0,totalEvents:0,trackedOrders:0,counts:{},age:{},suspiciousByEngineer:[],recent:[]})):null;
   return {
     key:'dataQuality',
     title:'جودة البيانات',
@@ -2199,7 +2207,7 @@ async function newsViolationIntelligence_(){
 async function buildLiveProjectNewsObservations_(){
   const obs=[];
   try{
-    const dq=await getDataQualityPage_();
+    const dq=await getDataQualityPage_({includeAdvice:false});
     const qObs=newsQualityObservations_(dq.quality||{});
     obs.push(...qObs);
     const qIssues=qObs.reduce((sum,x)=>sum+Number(x.value||0),0);
@@ -2245,9 +2253,16 @@ async function buildLiveProjectNewsObservations_(){
   return obs;
 }
 
+let projectNewsInFlight_=null,projectNewsLast_=null,projectNewsRetryAfter_=0;
 async function getProjectNews(){
+  const hit=cacheGet('PDC_PROJECT_NEWS_LIVE_V4');if(hit)return hit;
+  if(!projectNewsInFlight_&&Date.now()>=projectNewsRetryAfter_){
+    projectNewsInFlight_=refreshProjectNews_().then(result=>{projectNewsLast_=result;return result}).catch(error=>{projectNewsRetryAfter_=Date.now()+60000;console.warn('Project news refresh failed:',String(error?.message||error).slice(0,180))}).finally(()=>{projectNewsInFlight_=null});
+  }
+  return projectNewsLast_?{...projectNewsLast_,stale:true,refreshing:!!projectNewsInFlight_}:{pending:true,refreshing:!!projectNewsInFlight_};
+}
+async function refreshProjectNews_(){
   const key='PDC_PROJECT_NEWS_LIVE_V4';
-  const hit=cacheGet(key);if(hit)return hit;
   const observations=await buildLiveProjectNewsObservations_();
   newsSmartAggregate_(observations);
   observations.forEach(newsObserve_);
@@ -2266,7 +2281,7 @@ async function getProjectNews(){
   try{sheetLinks=await projectNewsSheetLinks_()}catch(e){console.warn('Project news sheet-link metadata skipped:',e.message||e)}
   const linkedRows=rows.map(r=>{const sourceSheet=clean_(r.sourceSheet)||newsInferSourceSheet_(r.eventKey,r.category);return {...r,sourceSheet,sheetUrl:sheetLinks[sourceSheet]||''}});
   const result={updatedAt:now_(),source:'live-sheet-analysis',retentionHours:72,rows:linkedRows};
-  cachePut(key,result,20);
+  cachePut(key,result,180);
   return result;
 }
 
@@ -2896,7 +2911,7 @@ app.use((req,res)=>{
 
 function startAdviceHistoryWatcher_(){
   const run=()=>getAdviceIntelligence_().then(x=>console.log(`Advice AI sync: ${x.agentEnabled?'enabled':'disabled'} | tracked=${x.trackedOrders||0} | excludedClosed=${x.excludedClosed||0} | new=${x.created||0} | pending=${x.counts?.pending||0}`)).catch(e=>console.warn('Advice history sync skipped:',e.message||e));
-  setTimeout(run,15000);
+  setTimeout(run,60000);
   const timer=setInterval(run,15*60*1000);
   if(typeof timer.unref==='function')timer.unref();
 }
