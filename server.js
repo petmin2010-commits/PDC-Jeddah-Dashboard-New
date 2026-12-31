@@ -505,12 +505,6 @@ async function ensureThursdayProgressSheet_(){
       }}]}
     });
   }
-  await sheets.spreadsheets.values.update({
-    spreadsheetId:SPREADSHEET_ID,
-    range:`${qSheet(THURSDAY_PROGRESS_SHEET)}!A1:I1`,
-    valueInputOption:'RAW',
-    requestBody:{values:[THURSDAY_PROGRESS_HEADERS]}
-  });
   return sheets;
 }
 
@@ -520,7 +514,13 @@ function isThursdaySnapshotDate_(dateStr){
   return !!(d.isValid&&d.weekday===4);
 }
 
-async function syncThursdayProgressHistory(payload){
+let thursdayHistoryQueue_=Promise.resolve();
+function syncThursdayProgressHistory(payload){
+  const next=thursdayHistoryQueue_.then(()=>syncThursdayProgressHistoryImpl_(payload));
+  thursdayHistoryQueue_=next.catch(()=>{});
+  return next;
+}
+async function syncThursdayProgressHistoryImpl_(payload){
   const sheets=await ensureThursdayProgressSheet_();
   const zone=APP.TZ||'Asia/Riyadh';
   const now=DateTime.now().setZone(zone);
@@ -536,10 +536,13 @@ async function syncThursdayProgressHistory(payload){
   const overallRate=thursdayProgressNum_(payload?.overallRate);
   const totalOrders=Math.max(0,Number(payload?.totalOrders||0));
   const completed=Math.max(0,Number(payload?.completed||0));
-  const range=`${qSheet(THURSDAY_PROGRESS_SHEET)}!A2:I2500`;
-  const raw=(await sheets.spreadsheets.values.get({
+  const range=`${qSheet(THURSDAY_PROGRESS_SHEET)}!A:I`;
+  const all=(await sheets.spreadsheets.values.get({
     spreadsheetId:SPREADSHEET_ID,range,valueRenderOption:'UNFORMATTED_VALUE'
-  })).data.values||[];
+  },{timeout:30000,retry:false})).data.values||[];
+  const header=all[0]||[];
+  if(THURSDAY_PROGRESS_HEADERS.some((v,i)=>v!==header[i]))await sheets.spreadsheets.values.update({spreadsheetId:SPREADSHEET_ID,range:`${qSheet(THURSDAY_PROGRESS_SHEET)}!A1:I1`,valueInputOption:'RAW',requestBody:{values:[THURSDAY_PROGRESS_HEADERS]}});
+  const raw=all.slice(1);
   const rows=raw.map((r,i)=>({
     row:i+2,date:String(r[0]||''),timestamp:String(r[1]||''),project:String(r[2]||''),
     overallRate:thursdayProgressNum_(r[3]),
@@ -549,7 +552,7 @@ async function syncThursdayProgressHistory(payload){
   const isThursday=now.weekday===4;
   const outRow=[today,timestamp,APP.TITLE,overallRate,totalOrders,completed,JSON.stringify(sections),JSON.stringify(summary),'v2-thursday'];
   const current=rows.find(x=>x.date===today);
-  const currentObj={row:current?.row||rows.length+2,date:today,timestamp,project:APP.TITLE,overallRate,totalOrders,completed,sections,summary};
+  const currentObj={row:current?.row||raw.length+2,date:today,timestamp,project:APP.TITLE,overallRate,totalOrders,completed,sections,summary};
 
   // الإغلاق الأسبوعي الرسمي: لا تُنشأ لقطة تاريخية إلا يوم الخميس.
   // خلال يوم الخميس يتم تحديث نفس اللقطة، وبعد انتهاء اليوم تظل ثابتة للمقارنات اللاحقة.
@@ -561,12 +564,9 @@ async function syncThursdayProgressHistory(payload){
         valueInputOption:'RAW',requestBody:{values:[outRow]}
       });
     }else{
-      await sheets.spreadsheets.values.append({
-        spreadsheetId:SPREADSHEET_ID,
-        range:`${qSheet(THURSDAY_PROGRESS_SHEET)}!A:I`,
-        valueInputOption:'RAW',insertDataOption:'INSERT_ROWS',
-        requestBody:{values:[outRow]}
-      });
+      const nextRow=raw.length+2;
+      // Use already allocated blank rows; never expand a nearly full workbook unnecessarily.
+      await sheets.spreadsheets.values.update({spreadsheetId:SPREADSHEET_ID,range:`${qSheet(THURSDAY_PROGRESS_SHEET)}!A${nextRow}:I${nextRow}`,valueInputOption:'RAW',requestBody:{values:[outRow]}});
     }
   }
 
@@ -955,7 +955,7 @@ async function readConfiguredSheet_(cfg,cacheKey,providedValues){
   if(cacheKey!=='workorders'){const hit=cacheGet(key);if(hit)return hit}
   // صفحة الطوارئ تعتمد فقط على الأعمدة حتى V. حصر النطاق هنا يقلل
   // حجم استجابة Google Sheets ووقت فتح التاب بصورة ملحوظة.
-const endColumn=cacheKey==='workorders'?'BD':cacheKey==='emergency'?'Z':cacheKey==='connections'?'AO':cacheKey==='permits'?'T':'AZ';  const values=providedValues??await valuesGet(`${qSheet(cfg.sheet)}!A:${endColumn}`);
+const endColumn=cacheKey==='workorders'?'BD':cacheKey==='emergency'?'Z':cacheKey==='connections'?'AO':cacheKey==='permits'?'T':cacheKey==='projects'?'AW':'AZ';  const values=providedValues??await valuesGet(`${qSheet(cfg.sheet)}!A:${endColumn}`);
   const headerRow=cfg.headerRow||1;
   if(values.length<headerRow)return [];
   const headers=(values[headerRow-1]||[]).map(clean_);
@@ -1450,7 +1450,7 @@ async function enrichWithWorkOrderH_(rows){
   });
 }
 
-const THURSDAY_TECH_RANGES_={projects:'AZ',connections:'AO',permits:'T',emergency:'Z'};
+const THURSDAY_TECH_RANGES_={projects:'AW',connections:'AO',permits:'T',emergency:'Z'};
 let thursdayTechnicalInFlight_=null;
 async function getThursdayTechnicalPages(){
   if(thursdayTechnicalInFlight_)return thursdayTechnicalInFlight_;
@@ -1468,8 +1468,15 @@ async function getThursdayTechnicalPages(){
     if(pending.length){
       assertConfig();
       const sheets=await getSheets();
-      const response=await sheets.spreadsheets.values.batchGet({spreadsheetId:SPREADSHEET_ID,ranges:pending.map(x=>x.range),valueRenderOption:'FORMATTED_VALUE'},{timeout:45000,retry:false});
-      const lists=response.data.valueRanges;
+      let lists;
+      try{
+        const response=await sheets.spreadsheets.values.batchGet({spreadsheetId:SPREADSHEET_ID,ranges:pending.map(x=>x.range),valueRenderOption:'FORMATTED_VALUE'},{timeout:30000,retry:false});
+        lists=response.data.valueRanges;
+      }catch(error){
+        // Same independent sheet-read strategy as Makkah, if batchGet is unavailable.
+        console.warn('Thursday batch read fallback:',String(error?.message||error).slice(0,300));
+        lists=await Promise.all(pending.map(async ({range})=>({range,values:await valuesGet(range)})));
+      }
       if(!Array.isArray(lists)||lists.length!==pending.length)throw Error('استجابة Google Sheets غير مكتملة');
       for(let i=0;i<pending.length;i++){
         const {key,range}=pending[i],entry=lists[i];
