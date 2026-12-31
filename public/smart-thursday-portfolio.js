@@ -1,6 +1,6 @@
 (function(){
 'use strict';
-const P={loaded:false,loading:false,loadedAt:0,pages:{},portfolio:null,history:null,charts:{},cross:{snapshot:'',chartId:'',series:''}};
+const P={loaded:false,loading:false,loadedAt:0,pages:{},portfolio:null,history:null,historyLoading:false,received:0,charts:{},cross:{snapshot:'',chartId:'',series:''}};
 const KEYS=['projects','connections','permits','emergency'];
 const LABELS={projects:'المشاريع',connections:'التوصيلات',permits:'التصاريح',operations:'العمليات بالإنشاءات',closures:'الإغلاقات',assets:'الأصول',emergency:'الطوارئ',attachments:'المرفقات',tasks:'متابعة المواقع',finance:'الماليات'};
 const e=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -9,7 +9,7 @@ const n=v=>{const m=t(v).replace(/,/g,'').match(/-?\d+(?:\.\d+)?/);return m?Numb
 const r1=v=>Math.round(Number(v||0)*10)/10;
 const pct=(a,b)=>b?r1((Number(a||0)/Number(b))*100):0;
 function norm(v){return t(v).normalize('NFKD').replace(/[\u064B-\u065F\u0670]/g,'').replace(/[أإآ]/g,'ا').replace(/ة/g,'ه').replace(/ى/g,'ي').toLowerCase()}
-function rpc(method,args=[]){return fetch('/api/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method,args})}).then(async x=>{const j=await x.json().catch(()=>({}));if(!x.ok||j.ok===false)throw new Error(j.error||('HTTP '+x.status));return j.result})}
+async function rpc(method,args=[]){const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),90000);try{const response=await fetch('/api/rpc',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method,args}),signal:controller.signal});const j=await response.json();if(!response.ok||j.ok===false||j.result==null)throw new Error(j.error||('HTTP '+response.status));return j.result}catch(err){if(err?.name==='AbortError')throw new Error('انتهت مهلة الاستجابة (90 ثانية)');throw err}finally{clearTimeout(timer)}}
 function isDone(v){const s=norm(v);return s==='تم التنفيذ'||s==='منجز'||s==='مكتمل'||s.includes('تم التنفيذ')||s.includes('تم الانجاز')}
 function negative(v){const s=norm(v);return !s?false:['لم يتم','غير مكتمل','غير منجز','لا يوجد','لم يستلم','لم يرفع','قيد','معاد','ناقص','موقوف','محول','تحت المراجعه'].some(x=>s.includes(x))}
 function positive(v){const s=norm(v);return !!s&&!negative(v)&&['تم','نعم','مكتمل','منجز','معتمد','صدر','مرفوع','جاهز','استلم','انته'].some(x=>s.includes(x))}
@@ -578,13 +578,15 @@ function render(root,legacy){
  let host=document.getElementById('stPortfolio');
  if(!host){host=document.createElement('section');host.id='stPortfolio';host.className='stp-root';const hero=root.querySelector('.st-hero');hero?hero.insertAdjacentElement('afterend',host):root.prepend(host)}
  if(P.loaded&&!P.loading&&Date.now()-P.loadedAt>180000){load(root,legacy,true);return}
- if(P.loading&&!P.loaded){host.innerHTML='<div class="stp-loading"><span></span><b>جاري تجميع مؤشرات الإنجاز الفني...</b><small>المشاريع، التوصيلات، التصاريح والطوارئ — كل مسار بصورة مستقلة</small></div>';return}
+ if(!P.loaded){const button=document.getElementById('stpExportReport');if(button)button.disabled=true}
+ if(P.loading&&!P.loaded){host.innerHTML='<div class="stp-loading"><span></span><b>جاري تجميع مؤشرات الإنجاز الفني... ('+P.received+' / '+KEYS.length+')</b><small>المشاريع، التوصيلات، التصاريح والطوارئ — كل مسار بصورة مستقلة</small></div>';return}
  if(P.error&&!P.loaded){host.innerHTML='<div class="stp-error">تعذر بناء الملخص التنفيذي: '+e(P.error)+'</div><button class="stp-retry" id="stpRetry">إعادة المحاولة</button>';document.getElementById('stpRetry').onclick=()=>{P.error='';load(root,legacy,true)};return}
  if(!P.loaded){host.innerHTML='<div class="stp-loading"><b>تهيئة الملخص التنفيذي...</b></div>';load(root,legacy);return}
  const x=P.portfolio,h=P.history||{},s=x.summary,trend=h.trend||[],latest=trend.length?trend[trend.length-1]:null,previous=trend.length>1?trend[trend.length-2]:null;
  host.innerHTML='<div id="stpCrossFilter" style="display:none;align-items:center;gap:10px;margin:8px 0 14px;padding:8px 12px;border:1px solid rgba(67,165,255,.35);border-radius:12px;background:rgba(67,165,255,.08)"><span></span><button type="button" style="margin-inline-start:auto">× مسح فلتر الشارت</button></div>'+
  '<div class="stp-section-head"><div><span>LIVE STATUS</span><h3>الوضع الحالي</h3></div><small>قراءة حية من الشيتات أياً كان اليوم — لا تعتمد على لقطة الخميس</small></div>'+
  '<div class="stp-section-grid stp-live-grid">'+x.sections.filter(v=>v.total).map(liveCard).join('')+'</div>'+
+ (P.historyLoading?'<div class="stp-loading"><small>تم تحميل الوضع الحالي؛ جاري مزامنة سجل الخميس الأسبوعي...</small></div>':h.ok===false?'<div class="stp-error">تعذر تحديث المقارنة الأسبوعية: '+e(h.error||'خطأ في المزامنة')+'</div><button class="stp-retry" id="stpHistoryRetry" type="button">إعادة المحاولة</button>':'')+
  '<div class="stp-section-head"><div><span>THURSDAY BASELINE DELTA</span><h3>الفرق بين خطي الأساس الأسبوعيين</h3></div><small>'+(previous&&latest?('مقارنة إغلاق '+previous.label+' مع '+latest.label):'تظهر الفروق بعد توفر لقطتي خميس رسميتين')+'</small></div>'+
  '<div class="stp-section-grid">'+x.sections.filter(v=>v.total||baselineSection(latest,v.key)||baselineSection(previous,v.key)).map(v=>baselineCard(v,latest,previous)).join('')+'</div>'+
  '<div class="stp-chart-grid">'+
@@ -594,7 +596,8 @@ function render(root,legacy){
  '<article class="stp-panel"><div><span>PROJECTS • STAGE STATUS</span><h3>تريند أعداد حالة المرحلة — المشاريع</h3></div><canvas id="stpProjectsStageStatusTrend"></canvas></article>'+
  '<article class="stp-panel"><div><span>CONNECTIONS • STAGE STATUS</span><h3>تريند أعداد حالة المرحلة — التوصيلات</h3></div><canvas id="stpConnectionsStageStatusTrend"></canvas></article>'+
  '</div>';
- const exportBtn=document.getElementById('stpExportReport');if(exportBtn)exportBtn.onclick=()=>exportThursdayReport();
+ const exportBtn=document.getElementById('stpExportReport');if(exportBtn){exportBtn.disabled=P.historyLoading||h.ok===false;exportBtn.onclick=()=>exportThursdayReport()}
+ const historyRetry=document.getElementById('stpHistoryRetry');if(historyRetry)historyRetry.onclick=()=>load(root,legacy,true);
  host.querySelectorAll('[data-stp-page]').forEach(c=>c.onclick=()=>{try{if(typeof openPage==='function')openPage(c.dataset.stpPage)}catch{}});
  setTimeout(()=>{drawCharts();renderCrossFilter()},20);
 }
@@ -608,19 +611,20 @@ window.SmartThursdayPortfolio={
 };
 async function load(root,legacy,force=false){
  if(P.loading)return;
- P.loading=true;P.error='';
+ P.loading=true;P.error='';P.received=0;P.historyLoading=false;
  if(force){P.loaded=false;P.pages={};P.portfolio=null;P.history=null}
  render(root,legacy);
  try{
-  const result=await Promise.all(KEYS.map(async k=>{try{return [k,await rpc('getPageData',[k])]}catch{return [k,{rows:[]}]}}));
-  P.pages=Object.fromEntries(result);P.portfolio=buildPortfolio();
+  const settled=await Promise.allSettled(KEYS.map(async k=>{try{const page=await rpc('getPageData',[k]);if(!Array.isArray(page?.rows))throw new Error('استجابة بيانات غير صالحة');return [k,page]}catch(err){throw new Error(LABELS[k]+': '+(err?.message||String(err)))}finally{P.received++;render(root,legacy)}}));
+  const failed=settled.filter(v=>v.status==='rejected');if(failed.length)throw new Error(failed.map(v=>v.reason?.message||String(v.reason)).join(' | '));
+  P.pages=Object.fromEntries(settled.map(v=>v.value));P.portfolio=buildPortfolio();
   const payload={
    overallRate:P.portfolio.summary.construction.progressRate,totalOrders:P.portfolio.summary.construction.total,completed:P.portfolio.summary.construction.completed,
    sections:P.portfolio.sections.map(s=>({key:s.key,label:s.label,rate:s.rate,total:s.total,completed:s.completed})),
    summary:{constructionProgressRate:P.portfolio.summary.construction.progressRate,constructionExecutionRate:P.portfolio.summary.construction.executionRate,projects:P.portfolio.summary.projects,connections:P.portfolio.summary.connections,permits:P.portfolio.summary.permits,emergency:P.portfolio.summary.emergency,stageBreakdowns:{projects:{stage:breakdown(P.pages.projects?.rows||[],'stage'),stageStatus:breakdown(P.pages.projects?.rows||[],'stageStatus')},connections:{stage:breakdown(P.pages.connections?.rows||[],'stage'),stageStatus:breakdown(P.pages.connections?.rows||[],'stageStatus')}}}
   };
-  try{P.history=await rpc('syncThursdayProgressHistory',[payload])}catch(err){P.history={ok:false,error:err.message,trend:[],sectionChanges:[],overallDelta:null}}
-  P.loaded=true;P.loadedAt=Date.now();
+  P.loaded=true;P.loadedAt=Date.now();P.historyLoading=true;render(root,legacy);
+  try{P.history=await rpc('syncThursdayProgressHistory',[payload]);if(!Array.isArray(P.history?.trend))throw new Error('استجابة سجل الخميس غير صالحة')}catch(err){P.history={ok:false,error:err?.message||String(err),trend:[],sectionChanges:[],overallDelta:null}}finally{P.historyLoading=false}
  }catch(err){
   P.loaded=false;P.error=err?.message||String(err);
  }finally{
