@@ -37,19 +37,23 @@ function render(rows){
  track.innerHTML='<span class="news-group">'+body+'</span><span class="news-group" aria-hidden="true">'+body+'</span>';
  requestAnimationFrame(()=>requestAnimationFrame(startMotion));
 }
+let newsLoading=false,lastNewsRequest=0;
 async function load(){
+ if(newsLoading||document.hidden||Date.now()-lastNewsRequest<15000)return;
+ newsLoading=true;lastNewsRequest=Date.now();
  const track=document.getElementById('projectNewsTrack');
  try{
   const r=await fetch('/api/rpc',{method:'POST',headers:{'Content-Type':'application/json','Cache-Control':'no-cache'},cache:'no-store',body:JSON.stringify({method:'getProjectNews',args:[]})});
   const data=await r.json().catch(()=>({}));
   if(!r.ok||data.ok===false)throw new Error(data.error||('HTTP '+r.status));
+  if(data.result?.pending){if(!lastRows.length&&track)track.innerHTML='<span class="news-empty-message">جاري تحديث الأخبار الذكية...</span>';return;}
   const rows=data.result?.rows||[];
   const sig=rows.map(x=>[x.eventKey||'',x.date||'',x.title||''].join('|')).join('¦');
   if(sig!==lastFeedSig){lastFeedSig=sig;render(rows);}
  }catch(e){
   console.error('Smart News load failed:',e);
-  if(track)track.innerHTML='<span class="news-empty-message">تعذر تحميل الأخبار الذكية — اضغط تحديث الصفحة.</span>';
- }
+  if(track&&!lastRows.length)track.innerHTML='<span class="news-empty-message">تعذر تحديث الأخبار الذكية مؤقتًا.</span>';
+ }finally{newsLoading=false;}
 }
 function boot(){
  loadSpeed();syncSpeedButton();
@@ -60,7 +64,7 @@ function boot(){
   document.getElementById('projectNewsTicker')?.classList.toggle('is-paused',paused);
   btn.textContent=paused?'▶':'❚❚';btn.setAttribute('aria-label',paused?'تشغيل شريط الأخبار':'إيقاف شريط الأخبار');
  });
- load();setInterval(load,60*1000);
+ setTimeout(load,20000);setInterval(load,60*1000);
  window.addEventListener('focus',load);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
  window.addEventListener('resize',()=>{if(lastRows.length)startMotion()});
